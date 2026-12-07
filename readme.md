@@ -1,41 +1,84 @@
----
-name: 本项目文件夹说明
-author: 张恒苗
-time: 2026.11.24
----
+# HTTP API 网关
 
-本项目是LLM后端API鉴权使用，通过鉴权key来获得本地大模型的运行
-监听端口：127.0.0.1:8321
-转发端口：127.0.0.1:15444
+网关根据客户端的 `Authorization: Bearer <API_KEY>` 选择上游服务，并按配置设置上游请求的 `Authorization` 头。网关保留请求方法、路径、查询参数和请求体，支持转发上游的状态码、响应头和流式响应。
 
-本项目是配合
-```bash
-autossh -M 0 -N -R 8000:127.0.0.1:8321 ShouEr
+[快速开始](#快速开始) · [配置](#配置) · [调用示例](#调用示例) · [SSH 反向转发](#ssh-反向转发)
+
+```mermaid
+flowchart LR
+    client[客户端] -->|网关密钥| gateway[HTTP API 网关]
+    gateway -->|按密钥选择上游| upstream[上游服务]
+    upstream -->|普通或流式响应| gateway
+    gateway -->|转发响应| client
 ```
-来使用的，目的是将ShouEr的8443端口接收https请求，并转发到本地的8000，通过 ssh 反向代理传送到本机8321进行鉴
 
-网关现支持以下接口（本地地址为 `http://127.0.0.1:8321`）：
+## 快速开始
 
-| 服务 | 网关路径 | 上游 | 网关鉴权 |
-| --- | --- | --- | --- |
-| LLM | `/v1/chat/completions` | `127.0.0.1:15444` | `Bearer CLIENT_API_KEY` |
-| ASR | `/v1/chat/completions` | `127.0.0.1:11444` | 同一个 `CLIENT_API_KEY` |
-| RAGFlow | `/...` | `127.0.0.1:9386/...` | 不校验、不注入密钥 |
-
-LLM 使用 `.env` 的 `UPSTREAM_API_KEY`，ASR 使用独立的 `UPSTREAM_API_KEY_ASR`（默认 `EMPTY`）访问上游；两者对外仍共用 `CLIENT_API_KEY`。`/v1/models` 返回两者的对外模型名称。
-LLM 和 ASR 的 Base URL 均为 `http://127.0.0.1:8321/v1`，完整接口为 `/v1/chat/completions`。
-网关按 JSON 请求体的 `model` 分流：`Qwen3.8-27B` 转发到 LLM，`qwen-asr` 转发到 ASR，并映射为各自的上游模型名。
-ASR 使用上游支持的聊天格式音频输入，`messages` 等字段原样保留；流式与非流式响应中的模型名均映射回请求使用的对外名称。
-
-RAGFlow 的入口为 `http://127.0.0.1:8321`，无需 `/ragflow` 前缀。例如 `/api/v1/datasets` 原样转发至 `http://127.0.0.1:9386/api/v1/datasets`。
-除网关的 `/health`、`/v1/models`、`/v1/models/{model_id}` 和 `POST /v1/chat/completions` 外，其他 HTTP 路径均转发至 RAGFlow，包括根路径 `/`。
-保留请求方法、查询参数、请求体、Cookie 和上游响应，支持 HTTP 流式响应；不添加网关密钥校验，也不注入 LLM/ASR 密钥。上游自身的鉴权仍由上游处理。
-原 `/v1/audio/transcriptions` 专用接口已移除，ASR 请使用统一的聊天接口。
-
-`MAX_BODY_SIZE` 限制 LLM JSON 请求（默认 1 MiB），`MAX_UPLOAD_SIZE` 限制 ASR JSON（包括 Base64 音频）和 RAGFlow 请求体（默认 100 MiB）。修改后需重启网关。
-
-运行本地模拟上游测试：
+在项目目录下复制配置模板，然后编辑 `.env`，填写上游地址和密钥。
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+cp .env.example .env
+```
+
+配置完成后运行启动脚本。
+
+```bash
+./start.sh
+```
+
+首次运行会创建并激活 `.venv`，安装依赖后启动网关。已有 `.venv` 时，脚本会激活它并直接启动网关。
+
+> [!NOTE]
+> 网关默认监听 `127.0.0.1:8321`。真实密钥保存在本地 `.env`。
+
+### 手动启动
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python main.py
+```
+
+## 配置
+
+
+| 环境变量           | 程序默认值         | 用途                           |
+| -------------------- | -------------------- | -------------------------------- |
+| `LOCAL_HOST`       | `127.0.0.1`        | 网关监听地址。                 |
+| `LOCAL_PORT`       | `8321`             | 网关监听端口。                 |
+| `MAX_BODY_SIZE`    | `1048576`（1 MiB） | 请求体大小上限，单位为字节。   |
+| `UPSTREAM_TIMEOUT` | `600`              | 读取上游响应的超时，单位为秒。 |
+| `UPSTREAMS`        | `[]`               | 上游服务列表，使用 JSON 数组。 |
+
+`UPSTREAMS` 中的每个对象对应一个上游服务。修改 `.env` 后重启网关以应用配置。
+
+
+| 字段               | 是否必填 | 用途                                                                                        |
+| -------------------- | ---------- | --------------------------------------------------------------------------------------------- |
+| `NAME`             | 否       | 用于识别配置项的服务名称。                                                                  |
+| `API_KEY`          | 是       | 客户端用此密钥选择上游。每个上游的密钥必须唯一。                                            |
+| `UPSTREAM_URL`     | 是       | 上游服务地址，只需填协议、主机和可选端口，例如 `https://api.example.com`。                  |
+| `UPSTREAM_API_KEY` | 是       | 网关用此密钥向上游发送 `Authorization: Bearer <UPSTREAM_API_KEY>`。填 `""` 时省略此请求头。 |
+| `MAX_BODY_SIZE`    | 否       | 指定该上游的请求体大小上限，单位为字节，须为正整数。省略时沿用全局设置，超限返回 `413`。    |
+
+下面是一条 `.env` 示例。地址和密钥均为占位值。
+
+```dotenv
+UPSTREAMS='[{"NAME":"Example API","API_KEY":"replace-with-gateway-key","UPSTREAM_URL":"https://api.example.com","UPSTREAM_API_KEY":"replace-with-upstream-key"}]'
+```
+
+## 调用示例
+
+将 `GATEWAY_API_KEY` 设为所选上游配置中的 `API_KEY`，并使用该上游支持的路径和参数。
+
+```bash
+curl -H "Authorization: Bearer ${GATEWAY_API_KEY}" \
+  'http://127.0.0.1:8321/v1/models'
+```
+
+例如，上游地址为 `https://api.example.com` 时，此请求转发到 `https://api.example.com/v1/models`。`/health` 等路径也由所选上游处理。缺少有效的网关密钥时，网关返回 `401`。
+
+```bash
+autossh -M 0 -N -R 8000:127.0.0.1:8321 user@ssh.example.com
 ```
