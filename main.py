@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import math
@@ -5,12 +6,13 @@ import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
+from typing import Optional
 
 import httpx
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 load_dotenv(interpolate=False)
 
@@ -18,6 +20,7 @@ LOCAL_HOST = os.getenv("LOCAL_HOST", "127.0.0.1")
 LOCAL_PORT = int(os.getenv("LOCAL_PORT", "8321"))
 MAX_BODY_SIZE = int(os.getenv("MAX_BODY_SIZE", "1048576"))
 UPSTREAM_TIMEOUT = float(os.getenv("UPSTREAM_TIMEOUT", "600"))
+MODEL_DISCOVERY_TIMEOUT = 5.0
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("llm-gateway")
@@ -94,9 +97,69 @@ def load_upstreams() -> dict[str, Upstream]:
     return upstreams
 
 
+async def discover_models(client: httpx.AsyncClient, upstream: Upstream, index: int):
+    headers = {"Authorization": f"Bearer {upstream.api_key}"} if upstream.api_key else {}
+    try:
+        response = await asyncio.wait_for(
+            client.get(upstream.url.copy_with(path="/v1/models"), headers=headers),
+            timeout=MODEL_DISCOVERY_TIMEOUT,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get("object", "list") != "list":
+            raise ValueError
+        models = payload.get("data")
+        if not isinstance(models, list) or any(
+            not isinstance(model, dict)
+            or not isinstance(model.get("id"), str)
+            or not model["id"].strip()
+            for model in models
+        ):
+            raise ValueError
+        return models
+    except httpx.HTTPStatusError as exc:
+        logger.warning("UPSTREAMS entry %d /v1/models returned HTTP %d", index, exc.response.status_code)
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        logger.warning("UPSTREAMS entry %d /v1/models timed out", index)
+    except httpx.HTTPError as exc:
+        logger.warning("UPSTREAMS entry %d /v1/models failed (%s)", index, type(exc).__name__)
+    except (ValueError, RecursionError):
+        logger.warning("UPSTREAMS entry %d returned an invalid model list", index)
+    return []
+
+
+async def load_model_routes(client: httpx.AsyncClient, upstreams: list[Upstream]):
+    discovered = await asyncio.gather(*(
+        discover_models(client, upstream, index)
+        for index, upstream in enumerate(upstreams, start=1)
+    ))
+    routes = {}
+    models = []
+    for index, (upstream, upstream_models) in enumerate(zip(upstreams, discovered), start=1):
+        for model in upstream_models:
+            model_id = model["id"]
+            if model_id in routes:
+                logger.warning("UPSTREAMS entry %d skipped duplicate model ID %r", index, model_id)
+                continue
+            routes[model_id] = upstream
+            created = model.get("created")
+            owned_by = model.get("owned_by")
+            models.append({
+                "id": model_id,
+                "object": "model",
+                "created": created if type(created) is int else 0,
+                "owned_by": owned_by if isinstance(owned_by, str) else "unknown",
+            })
+    return routes, models
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.upstreams = load_upstreams()
+    universal_key = os.getenv("UNIVERSAL_API_KEY", "")
+    if universal_key and (not is_bearer_token(universal_key) or universal_key in app.state.upstreams):
+        raise RuntimeError("UNIVERSAL_API_KEY must be a unique ASCII API key without whitespace")
+    app.state.universal_key = universal_key or None
     timeout = httpx.Timeout(connect=10.0, read=UPSTREAM_TIMEOUT, write=30.0, pool=10.0)
 
     # Each caller owns its cookies. The shared HTTP client only manages connections.
@@ -107,6 +170,14 @@ async def lifespan(app: FastAPI):
         cookies=cookie_jar,
     ) as client:
         app.state.http = client
+        if universal_key:
+            routes, models = await load_model_routes(client, list(app.state.upstreams.values()))
+            app.state.model_routes = routes
+            app.state.models = models
+            app.state.model_body_limit = max(
+                (upstream.max_body_size for upstream in routes.values()), default=MAX_BODY_SIZE,
+            )
+            logger.info("Universal API key can route %d models", len(routes))
         logger.info("Gateway started with %d upstreams", len(app.state.upstreams))
         yield
 
@@ -120,19 +191,19 @@ app = FastAPI(
 )
 
 
-def select_upstream(request: Request) -> Upstream:
+def bearer_token(request: Request) -> Optional[str]:
     authorization = request.headers.getlist("authorization")
     if len(authorization) == 1:
         scheme, _, token = authorization[0].partition(" ")
         if scheme.lower() == "bearer":
-            upstream = request.app.state.upstreams.get(token.strip())
-            if upstream is not None:
-                return upstream
+            return token.strip()
+    return None
 
-    raise HTTPException(
-        status_code=401,
-        detail={"error": {"message": "Invalid API Key", "type": "authentication_error"}},
-        headers={"WWW-Authenticate": "Bearer"},
+
+def model_error(status_code: int, message: str, code: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": {"message": message, "type": "invalid_request_error", "code": code}},
     )
 
 
@@ -186,8 +257,41 @@ async def proxy(scope, receive, send):
         return
 
     request = Request(scope, receive)
-    upstream = select_upstream(request)
-    body = await read_body(request, upstream.max_body_size)
+    state = request.app.state
+    token = bearer_token(request)
+    if token and token == state.universal_key:
+        if request.method == "GET" and scope["path"] == "/v1/models":
+            await JSONResponse({"object": "list", "data": state.models})(scope, receive, send)
+            return
+        if request.method != "POST" or scope["path"] != "/v1/chat/completions":
+            await model_error(404, "Unsupported API endpoint", "not_found")(scope, receive, send)
+            return
+
+        body = await read_body(request, state.model_body_limit)
+        try:
+            payload = json.loads(body)
+            model = payload.get("model") if isinstance(payload, dict) else None
+        except (ValueError, RecursionError):
+            await model_error(400, "Invalid JSON request body", "invalid_json")(scope, receive, send)
+            return
+        if not isinstance(model, str) or not model.strip():
+            await model_error(400, "A nonempty model is required", "invalid_model")(scope, receive, send)
+            return
+        upstream = state.model_routes.get(model)
+        if upstream is None:
+            await model_error(404, "Model not found", "model_not_found")(scope, receive, send)
+            return
+        if len(body) > upstream.max_body_size:
+            raise HTTPException(413, "Request too large")
+    else:
+        upstream = state.upstreams.get(token)
+        if upstream is None:
+            raise HTTPException(
+                status_code=401,
+                detail={"error": {"message": "Invalid API Key", "type": "authentication_error"}},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        body = await read_body(request, upstream.max_body_size)
     target = scope["raw_path"] or b"/"
     if scope["query_string"]:
         target += b"?" + scope["query_string"]
@@ -205,7 +309,7 @@ async def proxy(scope, receive, send):
     upstream_request.method = request.method
 
     try:
-        response = await request.app.state.http.send(upstream_request, stream=True)
+        response = await state.http.send(upstream_request, stream=True)
     except httpx.TimeoutException:
         raise HTTPException(504, "Upstream timeout") from None
     except httpx.RequestError:

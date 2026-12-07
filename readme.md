@@ -1,6 +1,6 @@
 # HTTP API 网关
 
-网关根据客户端的 `Authorization: Bearer <API_KEY>` 选择上游服务，并按配置设置上游请求的 `Authorization` 头。网关保留请求方法、路径、查询参数和请求体，支持转发上游的状态码、响应头和流式响应。
+网关根据客户端的 `Authorization: Bearer <API_KEY>` 选择上游服务。使用通用密钥时，网关根据 OpenAI 聊天请求中的 `model` 选择上游。网关按配置设置上游请求的 `Authorization` 头，保留请求方法、路径、查询参数和请求体，并转发上游的状态码、响应头和流式响应。
 
 [快速开始](#快速开始) · [配置](#配置) · [调用示例](#调用示例) · [SSH 反向转发](#ssh-反向转发)
 
@@ -50,6 +50,7 @@ python main.py
 | `MAX_BODY_SIZE`    | `1048576`（1 MiB） | 请求体大小上限，单位为字节。   |
 | `UPSTREAM_TIMEOUT` | `600`              | 读取上游响应的超时，单位为秒。 |
 | `UPSTREAMS`        | `[]`               | 上游服务列表，使用 JSON 数组。 |
+| `UNIVERSAL_API_KEY` | 空                 | 可选的 OpenAI 通用密钥，必须与各上游的 `API_KEY` 不同。留空时关闭通用路由。 |
 
 `UPSTREAMS` 中的每个对象对应一个上游服务。修改 `.env` 后重启网关以应用配置。
 
@@ -69,6 +70,26 @@ UPSTREAMS='[{"NAME":"Example API","API_KEY":"replace-with-gateway-key","UPSTREAM
 ```
 
 ## 调用示例
+
+### 使用 OpenAI 通用密钥
+
+在网关的 `.env` 中设置 `UNIVERSAL_API_KEY`，然后重启。网关在启动时用各上游的 `UPSTREAM_API_KEY` 并行请求 `GET /v1/models`。每个上游探测最多等待 5 秒，失败时记录日志并跳过该上游。模型 ID 重复时，使用 `UPSTREAMS` 中最靠前且返回该模型的上游。重启网关会重新发现模型。
+
+在客户端将 Base URL 设为 `http://127.0.0.1:8321/v1`，API key 设为通用密钥。先从 `GET /v1/models` 获取模型 ID，再用 `POST /v1/chat/completions` 调用所选模型。
+
+```bash
+curl -H "Authorization: Bearer ${UNIVERSAL_API_KEY}" \
+  'http://127.0.0.1:8321/v1/models'
+
+curl -H "Authorization: Bearer ${UNIVERSAL_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"replace-with-model-id","messages":[{"role":"user","content":"你好"}]}' \
+  'http://127.0.0.1:8321/v1/chat/completions'
+```
+
+通用密钥的模型列表来自上游声明。聊天调用是否可用，由选中的上游决定。请求未知模型时，网关返回 `404` 和 `model_not_found`。
+
+### 使用指定上游的密钥
 
 将 `GATEWAY_API_KEY` 设为所选上游配置中的 `API_KEY`，并使用该上游支持的路径和参数。
 
