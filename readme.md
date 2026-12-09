@@ -1,6 +1,6 @@
 # HTTP API 网关
 
-网关根据客户端的 `Authorization: Bearer <API_KEY>` 选择上游服务。使用通用密钥时，网关根据 OpenAI 聊天请求中的 `model` 选择上游。网关按配置设置上游请求的 `Authorization` 头，保留请求方法、路径、查询参数和请求体，并转发上游的状态码、响应头和流式响应。
+网关根据客户端的 `Authorization: Bearer <API_KEY>` 选择上游服务。使用通用密钥时，网关根据 OpenAI 聊天请求中的 `model` 选择上游。网关按配置设置上游请求的 `Authorization` 头，保留请求方法、路径和查询参数，并转发上游的状态码、响应头和流式响应。请求体默认原样转发，可按上游配置将所有 `system` 消息合并为开头的一条。
 
 [快速开始](#快速开始) · [配置](#配置) · [调用示例](#调用示例) · [SSH 反向转发](#ssh-反向转发)
 
@@ -62,16 +62,19 @@ python main.py
 | `UPSTREAM_URL`     | 是       | 上游服务地址，只需填协议、主机和可选端口，例如 `https://api.example.com`。                  |
 | `UPSTREAM_API_KEY` | 是       | 网关用此密钥向上游发送 `Authorization: Bearer <UPSTREAM_API_KEY>`。填 `""` 时省略此请求头。 |
 | `MAX_BODY_SIZE`    | 否       | 指定该上游的请求体大小上限，单位为字节，须为正整数。省略时沿用全局设置，超限返回 `413`。    |
+| `SYSTEM_MESSAGES_FIRST` | 否 | 使用 JSON 布尔值 `true` 或 `false`，默认 `false`。启用时将所有 `system` 消息合并为 `messages` 数组开头的一条。 |
+
+开关对指定上游密钥和通用密钥均生效。开启后，网关检查未压缩的 JSON 请求体中顶层的 `messages` 数组。例如，`system → user → system → assistant → user` 会调整为 `system → user → assistant → user`。合并时按原顺序拼接 `system` 内容，各段之间插入空行。支持字符串和文本内容块，且保留第一条 `system` 的其他字段。其余消息的内容与顺序保持原样。关闭开关或无需调整时，请求体按原始字节转发。
 
 下面是一条 `.env` 示例。地址和密钥均为占位值。
 
 ```dotenv
-UPSTREAMS='[{"NAME":"Example API","API_KEY":"replace-with-gateway-key","UPSTREAM_URL":"https://api.example.com","UPSTREAM_API_KEY":"replace-with-upstream-key"}]'
+UPSTREAMS='[{"NAME":"Example API","API_KEY":"replace-with-gateway-key","UPSTREAM_URL":"https://api.example.com","UPSTREAM_API_KEY":"replace-with-upstream-key","SYSTEM_MESSAGES_FIRST":true}]'
 ```
 
 ## 转发日志
 
-网关将每次向上游发送的请求及转发的响应追加到项目目录下的 `forwarding.log`。每行是一条 JSON 记录，使用 `request_id` 将请求、响应状态和响应正文分块关联起来。正文保留原始字节，能按 UTF-8 解码的部分以文本保存，其余以 Base64 保存。响应中途断开时，已记录的分块仍会保留，`response_end` 中的 `complete` 为 `false`。
+网关将每次向上游发送的请求及转发的响应追加到项目目录下的 `forwarding.log`。每行是一条 JSON 记录，使用 `request_id` 将请求、响应状态和响应正文分块关联起来。日志记录实际转发的请求体和响应正文，能按 UTF-8 解码的部分以文本保存，其余以 Base64 保存。响应中途断开时，已记录的分块仍会保留，`response_end` 中的 `complete` 为 `false`。
 
 认证和 Cookie 头的值会脱敏。日志仍包含查询参数和完整正文，请按其中的数据敏感程度管理文件。`.gitignore` 已忽略所有 `.log` 文件。
 

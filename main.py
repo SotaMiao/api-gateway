@@ -74,6 +74,7 @@ class Upstream:
     url: httpx.URL
     api_key: str
     max_body_size: int
+    system_messages_first: bool = False
 
 
 def is_bearer_token(value):
@@ -130,7 +131,11 @@ def load_upstreams() -> dict[str, Upstream]:
         if type(limit) is not int or limit <= 0:
             raise RuntimeError(f"{location} MAX_BODY_SIZE must be a positive integer")
 
-        upstreams[client_key] = Upstream(url, upstream_key, limit)
+        system_messages_first = entry.get("SYSTEM_MESSAGES_FIRST", False)
+        if not isinstance(system_messages_first, bool):
+            raise RuntimeError(f"{location} SYSTEM_MESSAGES_FIRST must be a JSON boolean")
+
+        upstreams[client_key] = Upstream(url, upstream_key, limit, system_messages_first)
 
     return upstreams
 
@@ -266,6 +271,50 @@ async def read_body(request: Request, limit: int) -> bytes:
     return bytes(body)
 
 
+def merge_system_messages(body: bytes, payload: Optional[dict]) -> bytes:
+    try:
+        if payload is None:
+            payload = json.loads(body)
+        messages = payload.get("messages") if isinstance(payload, dict) else None
+        if not isinstance(messages, list) or any(not isinstance(message, dict) for message in messages):
+            return body
+
+        system_messages = [message for message in messages if message.get("role") == "system"]
+        if not system_messages or (len(system_messages) == 1 and messages[0] is system_messages[0]):
+            return body
+        first = system_messages[0]
+        if len(system_messages) > 1:
+            contents = [message.get("content") for message in system_messages]
+            if all(isinstance(content, str) for content in contents):
+                merged = "\n\n".join(contents)
+            else:
+                merged = []
+                for index, content in enumerate(contents):
+                    if isinstance(content, str):
+                        content = [{"type": "text", "text": content}]
+                    if not isinstance(content, list) or any(
+                        not isinstance(part, dict)
+                        or part.get("type") != "text"
+                        or not isinstance(part.get("text"), str)
+                        for part in content
+                    ):
+                        return body
+                    if index:
+                        merged.append({"type": "text", "text": "\n\n"})
+                    merged.extend(content)
+            first = {**first, "content": merged}
+
+        remaining = [message for message in messages if message.get("role") != "system"]
+        return json.dumps(
+            {**payload, "messages": [first, *remaining]},
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (ValueError, RecursionError):
+        return body
+
+
 def proxy_headers(headers, excluded=frozenset()):
     connection_options = {
         option.strip().lower()
@@ -297,6 +346,7 @@ async def proxy(scope, receive, send):
     request = Request(scope, receive)
     state = request.app.state
     token = bearer_token(request)
+    payload = None
     if token and token == state.universal_key:
         if request.method == "GET" and scope["path"] == "/v1/models":
             await JSONResponse({"object": "list", "data": state.models})(scope, receive, send)
@@ -330,6 +380,13 @@ async def proxy(scope, receive, send):
                 headers={"WWW-Authenticate": "Bearer"},
             )
         body = await read_body(request, upstream.max_body_size)
+
+    if (
+        upstream.system_messages_first
+        and request.headers.get("content-encoding", "identity").lower() == "identity"
+    ):
+        body = merge_system_messages(body, payload)
+
     target = scope["raw_path"] or b"/"
     if scope["query_string"]:
         target += b"?" + scope["query_string"]
