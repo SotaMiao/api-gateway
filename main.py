@@ -1,14 +1,13 @@
 import asyncio
-import base64
 import json
 import logging
 import math
 import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
+from time import perf_counter
 from typing import Optional
 from uuid import uuid4
 
@@ -17,6 +16,8 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+
+from forward_log import ForwardLog
 
 load_dotenv(interpolate=False)
 
@@ -34,39 +35,6 @@ HOP_HEADERS = {
     b"connection", b"keep-alive", b"proxy-authenticate", b"proxy-authorization",
     b"proxy-connection", b"te", b"trailer", b"transfer-encoding", b"upgrade",
 }
-SENSITIVE_HEADERS = {
-    b"authorization", b"proxy-authorization", b"cookie", b"set-cookie",
-    b"api-key", b"x-api-key", b"x-goog-api-key",
-}
-
-
-def log_headers(headers):
-    return [
-        (key.decode("latin-1"), "[REDACTED]" if key.lower() in SENSITIVE_HEADERS else value.decode("latin-1"))
-        for key, value in headers
-    ]
-
-
-def log_body(body: bytes):
-    try:
-        return {"encoding": "utf-8", "data": body.decode("utf-8")}
-    except UnicodeDecodeError:
-        return {"encoding": "base64", "data": base64.b64encode(body).decode("ascii")}
-
-
-def append_forward_log(request_id: str, event: str, **fields):
-    record = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "request_id": request_id,
-        "event": event,
-        **fields,
-    }
-    try:
-        fd = os.open(FORWARD_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as log:
-            log.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except OSError:
-        logger.exception("Could not write forwarding log for request %s", request_id)
 
 
 @dataclass(frozen=True)
@@ -204,15 +172,22 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("UNIVERSAL_API_KEY must be a unique ASCII API key without whitespace")
     app.state.universal_key = universal_key or None
     timeout = httpx.Timeout(connect=10.0, read=UPSTREAM_TIMEOUT, write=30.0, pool=10.0)
+    max_connections = int(os.getenv("UPSTREAM_MAX_CONNECTIONS", "1024"))
+    if max_connections <= 0:
+        raise RuntimeError("UPSTREAM_MAX_CONNECTIONS must be a positive integer")
+    limits = httpx.Limits(max_connections=max_connections, max_keepalive_connections=min(max_connections, 128))
+    forward_log = ForwardLog(FORWARD_LOG, os.getenv("FORWARD_LOG_MODE", "summary"))
 
     # Each caller owns its cookies. The shared HTTP client only manages connections.
     cookie_jar = CookieJar(policy=DefaultCookiePolicy(allowed_domains=()))
-    async with httpx.AsyncClient(
+    async with forward_log, httpx.AsyncClient(
         timeout=timeout,
+        limits=limits,
         trust_env=False,
         cookies=cookie_jar,
     ) as client:
         app.state.http = client
+        app.state.forward_log = forward_log
         if universal_key:
             routes, models = await load_model_routes(client, list(app.state.upstreams.values()))
             app.state.model_routes = routes
@@ -403,47 +378,71 @@ async def proxy(scope, receive, send):
     upstream_request.url = ProxyURL(upstream.url, target)
     upstream_request.method = request.method
 
+    forward_log = state.forward_log
     request_id = uuid4().hex
-    append_forward_log(
-        request_id, "request",
-        method=upstream_request.method,
-        upstream=str(upstream.url),
-        target=target.decode("latin-1"),
-        headers=log_headers(upstream_request.headers.raw),
-        body=log_body(body),
-    )
+    started = perf_counter()
+    if forward_log.full:
+        forward_log.append(
+            request_id, "request", method=upstream_request.method,
+            upstream=str(upstream.url), target=target.decode("latin-1"),
+            headers=upstream_request.headers.raw, body=body,
+        )
 
-    try:
-        response = await state.http.send(upstream_request, stream=True)
-    except httpx.TimeoutException as exc:
-        append_forward_log(request_id, "error", status_code=504, error=type(exc).__name__)
-        raise HTTPException(504, "Upstream timeout") from None
-    except httpx.RequestError as exc:
-        append_forward_log(request_id, "error", status_code=502, error=type(exc).__name__)
-        raise HTTPException(502, "Upstream unavailable") from None
-
+    response = None
+    status_code = None
+    error = None
+    response_bytes = 0
+    response_chunks = 0
     complete = False
 
     async def stream_response():
-        nonlocal complete
+        nonlocal complete, response_bytes, response_chunks
         async for chunk in response.aiter_raw():
-            append_forward_log(request_id, "response_chunk", body=log_body(chunk))
+            response_bytes += len(chunk)
+            response_chunks += 1
+            if forward_log.full:
+                forward_log.append(request_id, "response_chunk", body=chunk)
             yield chunk
         complete = True
 
     try:
-        result = StreamingResponse(stream_response(), status_code=response.status_code)
+        try:
+            response = await state.http.send(upstream_request, stream=True)
+        except httpx.RequestError as exc:
+            error = type(exc).__name__
+            if isinstance(exc, httpx.TimeoutException):
+                raise HTTPException(504, "Upstream timeout") from None
+            raise HTTPException(502, "Upstream unavailable") from None
+
+        status_code = response.status_code
+        result = StreamingResponse(stream_response(), status_code=status_code)
         result.raw_headers = [(key.lower(), value) for key, value in proxy_headers(response.headers.raw)]
-        append_forward_log(
-            request_id, "response",
-            status_code=result.status_code, headers=log_headers(result.raw_headers),
-        )
+        if forward_log.full:
+            forward_log.append(request_id, "response", status_code=status_code, headers=result.raw_headers)
         await result(scope, receive, send)
+    except HTTPException as exc:
+        status_code = exc.status_code
+        if forward_log.full:
+            forward_log.append(request_id, "error", status_code=status_code, error=error)
+        raise
+    except (Exception, asyncio.CancelledError) as exc:
+        error = type(exc).__name__
+        raise
     finally:
         try:
-            await response.aclose()
+            if response is not None:
+                await response.aclose()
         finally:
-            append_forward_log(request_id, "response_end", complete=complete)
+            if not forward_log.full:
+                forward_log.append(
+                    request_id, "summary", method=upstream_request.method, upstream=str(upstream.url),
+                    target=scope["raw_path"].decode("latin-1") or scope["path"],
+                    status_code=status_code, error=error, complete=complete,
+                    request_bytes=len(body), response_bytes=response_bytes, response_chunks=response_chunks,
+                    duration_ms=round((perf_counter() - started) * 1000, 3),
+                )
+            elif response is not None:
+                forward_log.append(request_id, "response_end", complete=complete)
 
 
 app.router.default = proxy
@@ -454,6 +453,7 @@ if __name__ == "__main__":
         app,
         host=LOCAL_HOST,
         port=LOCAL_PORT,
+        backlog=2048,
         log_level="info",
         access_log=True,
     )

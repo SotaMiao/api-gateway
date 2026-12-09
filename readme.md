@@ -49,6 +49,8 @@ python main.py
 | `LOCAL_PORT`       | `8321`             | 网关监听端口。                 |
 | `MAX_BODY_SIZE`    | `1048576`（1 MiB） | 请求体大小上限，单位为字节。   |
 | `UPSTREAM_TIMEOUT` | `600`              | 读取上游响应的超时，单位为秒。 |
+| `UPSTREAM_MAX_CONNECTIONS` | `1024`    | 每个网关进程的上游 HTTP 连接上限。 |
+| `FORWARD_LOG_MODE` | `summary`          | `summary` 记录转发摘要，`full` 记录完整请求及响应分块。 |
 | `UPSTREAMS`        | `[]`               | 上游服务列表，使用 JSON 数组。 |
 | `UNIVERSAL_API_KEY` | 空                 | 可选的 OpenAI 通用密钥，必须与各上游的 `API_KEY` 不同。留空时关闭通用路由。 |
 
@@ -74,9 +76,13 @@ UPSTREAMS='[{"NAME":"Example API","API_KEY":"replace-with-gateway-key","UPSTREAM
 
 ## 转发日志
 
-网关将每次向上游发送的请求及转发的响应追加到项目目录下的 `forwarding.log`。每行是一条 JSON 记录，使用 `request_id` 将请求、响应状态和响应正文分块关联起来。日志记录实际转发的请求体和响应正文，能按 UTF-8 解码的部分以文本保存，其余以 Base64 保存。响应中途断开时，已记录的分块仍会保留，`response_end` 中的 `complete` 为 `false`。
+网关将日志以 JSON Lines 格式追加到项目目录下的 `forwarding.log`。默认的 `summary` 模式对每次转发记录一条摘要，其中包含请求 ID、上游地址、请求路径、HTTP 状态、耗时、请求与响应字节数、响应分块数和完成状态。摘要省略查询参数、请求头和正文。
 
-认证和 Cookie 头的值会脱敏。日志仍包含查询参数和完整正文，请按其中的数据敏感程度管理文件。`.gitignore` 已忽略所有 `.log` 文件。
+设置 `FORWARD_LOG_MODE=full` 可记录请求和响应的详细内容。通过 `request_id` 关联 `request`、`response`、`response_chunk` 和 `response_end` 记录。正文以 UTF-8 文本或 Base64 保存，认证和 Cookie 头会脱敏。响应中途断开时，`response_end` 中的 `complete` 为 `false`。
+
+两种模式都在后台批量追加日志，网关正常退出时会写完队列。队列达到 8192 条记录或待写正文达到 128 MiB 时，会丢弃超出容量的日志，并通过进程日志报告丢弃数量。该限制适用于日志队列，流式响应仍逐块转发。
+
+1000 路 HTTP/1.1 流式请求同时活跃时，网关约需 2000 个文件描述符用来连接客户端和上游。文件描述符上限需留出额外空间，例如 `ulimit -n 4096`。上游服务需有足够的并发容量。
 
 ## 调用示例
 
