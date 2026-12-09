@@ -69,6 +69,12 @@ python main.py
 UPSTREAMS='[{"NAME":"Example API","API_KEY":"replace-with-gateway-key","UPSTREAM_URL":"https://api.example.com","UPSTREAM_API_KEY":"replace-with-upstream-key"}]'
 ```
 
+## 转发日志
+
+网关将每次向上游发送的请求及转发的响应追加到项目目录下的 `forwarding.log`。每行是一条 JSON 记录，使用 `request_id` 将请求、响应状态和响应正文分块关联起来。正文保留原始字节，能按 UTF-8 解码的部分以文本保存，其余以 Base64 保存。响应中途断开时，已记录的分块仍会保留，`response_end` 中的 `complete` 为 `false`。
+
+认证和 Cookie 头的值会脱敏。日志仍包含查询参数和完整正文，请按其中的数据敏感程度管理文件。`.gitignore` 已忽略所有 `.log` 文件。
+
 ## 调用示例
 
 ### 使用 OpenAI 通用密钥

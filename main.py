@@ -1,12 +1,16 @@
 import asyncio
+import base64
 import json
 import logging
 import math
 import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from http.cookiejar import CookieJar, DefaultCookiePolicy
+from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 import httpx
 import uvicorn
@@ -21,6 +25,7 @@ LOCAL_PORT = int(os.getenv("LOCAL_PORT", "8321"))
 MAX_BODY_SIZE = int(os.getenv("MAX_BODY_SIZE", "1048576"))
 UPSTREAM_TIMEOUT = float(os.getenv("UPSTREAM_TIMEOUT", "600"))
 MODEL_DISCOVERY_TIMEOUT = 5.0
+FORWARD_LOG = Path(__file__).resolve().with_name("forwarding.log")
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("llm-gateway")
@@ -29,6 +34,39 @@ HOP_HEADERS = {
     b"connection", b"keep-alive", b"proxy-authenticate", b"proxy-authorization",
     b"proxy-connection", b"te", b"trailer", b"transfer-encoding", b"upgrade",
 }
+SENSITIVE_HEADERS = {
+    b"authorization", b"proxy-authorization", b"cookie", b"set-cookie",
+    b"api-key", b"x-api-key", b"x-goog-api-key",
+}
+
+
+def log_headers(headers):
+    return [
+        (key.decode("latin-1"), "[REDACTED]" if key.lower() in SENSITIVE_HEADERS else value.decode("latin-1"))
+        for key, value in headers
+    ]
+
+
+def log_body(body: bytes):
+    try:
+        return {"encoding": "utf-8", "data": body.decode("utf-8")}
+    except UnicodeDecodeError:
+        return {"encoding": "base64", "data": base64.b64encode(body).decode("ascii")}
+
+
+def append_forward_log(request_id: str, event: str, **fields):
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "request_id": request_id,
+        "event": event,
+        **fields,
+    }
+    try:
+        fd = os.open(FORWARD_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as log:
+            log.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        logger.exception("Could not write forwarding log for request %s", request_id)
 
 
 @dataclass(frozen=True)
@@ -308,21 +346,47 @@ async def proxy(scope, receive, send):
     upstream_request.url = ProxyURL(upstream.url, target)
     upstream_request.method = request.method
 
-    try:
-        response = await state.http.send(upstream_request, stream=True)
-    except httpx.TimeoutException:
-        raise HTTPException(504, "Upstream timeout") from None
-    except httpx.RequestError:
-        raise HTTPException(502, "Upstream unavailable") from None
+    request_id = uuid4().hex
+    append_forward_log(
+        request_id, "request",
+        method=upstream_request.method,
+        upstream=str(upstream.url),
+        target=target.decode("latin-1"),
+        headers=log_headers(upstream_request.headers.raw),
+        body=log_body(body),
+    )
 
     try:
-        result = StreamingResponse(response.aiter_raw(), status_code=response.status_code)
-        result.raw_headers = [
-            (key.lower(), value) for key, value in proxy_headers(response.headers.raw)
-        ]
+        response = await state.http.send(upstream_request, stream=True)
+    except httpx.TimeoutException as exc:
+        append_forward_log(request_id, "error", status_code=504, error=type(exc).__name__)
+        raise HTTPException(504, "Upstream timeout") from None
+    except httpx.RequestError as exc:
+        append_forward_log(request_id, "error", status_code=502, error=type(exc).__name__)
+        raise HTTPException(502, "Upstream unavailable") from None
+
+    complete = False
+
+    async def stream_response():
+        nonlocal complete
+        async for chunk in response.aiter_raw():
+            append_forward_log(request_id, "response_chunk", body=log_body(chunk))
+            yield chunk
+        complete = True
+
+    try:
+        result = StreamingResponse(stream_response(), status_code=response.status_code)
+        result.raw_headers = [(key.lower(), value) for key, value in proxy_headers(response.headers.raw)]
+        append_forward_log(
+            request_id, "response",
+            status_code=result.status_code, headers=log_headers(result.raw_headers),
+        )
         await result(scope, receive, send)
     finally:
-        await response.aclose()
+        try:
+            await response.aclose()
+        finally:
+            append_forward_log(request_id, "response_end", complete=complete)
 
 
 app.router.default = proxy
